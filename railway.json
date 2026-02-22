@@ -6,6 +6,6 @@
   },
   "deploy": {
     "rootDir": "backend",
-    "startCommand": "npx prisma migrate deploy && npm run start"
+    "startCommand": "npm run start"
   }
 }
