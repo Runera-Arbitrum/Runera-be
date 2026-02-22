@@ -32,6 +32,55 @@ function getDomain() {
   };
 }
 
+// ── Achievement NFT EIP-712 ──────────────────────────────────────────
+
+const ACHIEVEMENT_DOMAIN_NAME = "RuneraAchievementDynamicNFT";
+const ACHIEVEMENT_DOMAIN_VERSION = "1";
+
+const CLAIM_ACHIEVEMENT_TYPES = {
+  ClaimAchievement: [
+    { name: "to", type: "address" },
+    { name: "eventId", type: "bytes32" },
+    { name: "tier", type: "uint8" },
+    { name: "metadataHash", type: "bytes32" },
+    { name: "nonce", type: "uint256" },
+    { name: "deadline", type: "uint256" },
+  ],
+};
+
+function getAchievementDomain() {
+  const chainId = Number(process.env.CHAIN_ID || 0);
+  const verifyingContract = process.env.ACHIEVEMENT_NFT_ADDRESS || "";
+  return {
+    name: ACHIEVEMENT_DOMAIN_NAME,
+    version: ACHIEVEMENT_DOMAIN_VERSION,
+    chainId,
+    verifyingContract,
+  };
+}
+
+async function signAchievementClaim(toAddress, eventId, tier, metadataHash, nonce, deadline) {
+  const privateKey = process.env.BACKEND_SIGNER_PRIVATE_KEY;
+  if (!privateKey) {
+    throw new Error("BACKEND_SIGNER_PRIVATE_KEY is not configured");
+  }
+
+  const wallet = new ethers.Wallet(privateKey);
+
+  const value = {
+    to: toAddress,
+    eventId,
+    tier,
+    metadataHash,
+    nonce: BigInt(nonce),
+    deadline: BigInt(deadline),
+  };
+
+  return wallet.signTypedData(getAchievementDomain(), CLAIM_ACHIEVEMENT_TYPES, value);
+}
+
+// ── Profile NFT EIP-712 ─────────────────────────────────────────────
+
 async function signProfileStatsUpdate(userAddress, stats, nonce, deadline) {
   const privateKey = process.env.BACKEND_SIGNER_PRIVATE_KEY;
   if (!privateKey) {
@@ -58,6 +107,9 @@ async function signProfileStatsUpdate(userAddress, stats, nonce, deadline) {
 
 module.exports = {
   STATS_UPDATE_TYPES,
+  CLAIM_ACHIEVEMENT_TYPES,
   getDomain,
+  getAchievementDomain,
   signProfileStatsUpdate,
+  signAchievementClaim,
 };

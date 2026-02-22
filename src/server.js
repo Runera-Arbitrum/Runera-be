@@ -12,7 +12,7 @@ const {
   calculateTier,
   calculateLongestStreakDays,
 } = require("./utils/levelTier");
-const { signProfileStatsUpdate } = require("./utils/eip712");
+const { signProfileStatsUpdate, signAchievementClaim } = require("./utils/eip712");
 
 dotenv.config();
 
@@ -29,6 +29,11 @@ const API_BASE_URL = process.env.API_BASE_URL || "http://localhost:4000";
 const CAN_SIGN_PROFILE =
   !!process.env.BACKEND_SIGNER_PRIVATE_KEY &&
   !!process.env.PROFILE_NFT_ADDRESS &&
+  !!process.env.CHAIN_ID;
+
+const CAN_SIGN_ACHIEVEMENT =
+  !!process.env.BACKEND_SIGNER_PRIVATE_KEY &&
+  !!process.env.ACHIEVEMENT_NFT_ADDRESS &&
   !!process.env.CHAIN_ID;
 
 const FAUCET_PRIVATE_KEY =
@@ -754,6 +759,64 @@ app.post("/run/submit", async (req, res) => {
             lastOnchainSyncAt: CAN_SIGN_PROFILE ? now : user.lastOnchainSyncAt,
           },
         });
+
+        // ── Event Progress Update ──────────────────────────────────────
+        const activeParticipations = await tx.eventParticipation.findMany({
+          where: { userId: user.id, status: "JOINED" },
+          include: { event: true },
+        });
+
+        let usedCompletionRunId = false;
+
+        for (const participation of activeParticipations) {
+          if (!isEventOpen(participation.event, now)) continue;
+
+          const newDistanceCovered =
+            participation.distanceCovered + payload.distanceMeters;
+
+          if (newDistanceCovered >= participation.event.targetDistanceMeters) {
+            // Event target reached → mark COMPLETED
+            const assignRunId = !usedCompletionRunId ? run.id : null;
+
+            await tx.eventParticipation.update({
+              where: { id: participation.id },
+              data: {
+                distanceCovered: newDistanceCovered,
+                status: "COMPLETED",
+                completedAt: now,
+                completionRunId: assignRunId,
+              },
+            });
+
+            if (assignRunId) usedCompletionRunId = true;
+
+            // Create Achievement record for later on-chain claim
+            await tx.achievement.create({
+              data: {
+                userId: user.id,
+                eventId: participation.eventId,
+                runId: run.id,
+                participationId: participation.id,
+                tier: updatedTier,
+                metadataHash: "0x" + "0".repeat(64),
+                verifiedDistanceMeters: newDistanceCovered,
+                verifiedAt: now,
+                rulesetHash:
+                  participation.event.rulesetHash || "0x" + "0".repeat(64),
+                validatorVersion: "1.0.0",
+                chainId:
+                  participation.event.chainId ||
+                  Number(process.env.CHAIN_ID || 0),
+              },
+            });
+          } else {
+            // Still in progress → just update distance
+            await tx.eventParticipation.update({
+              where: { id: participation.id },
+              data: { distanceCovered: newDistanceCovered },
+            });
+          }
+        }
       } else {
         await tx.run.update({
           where: { id: run.id },
@@ -997,27 +1060,48 @@ app.get("/events", async (req, res) => {
     if (user) {
       const participations = await prisma.eventParticipation.findMany({
         where: { userId: user.id },
-        select: { eventId: true, status: true },
+        select: { eventId: true, status: true, distanceCovered: true },
       });
       participationMap = new Map(
-        participations.map((item) => [item.eventId, item.status]),
+        participations.map((item) => [
+          item.eventId,
+          { status: item.status, distanceCovered: item.distanceCovered },
+        ]),
       );
     }
 
     const now = new Date();
-    const response = events.map((event) => ({
-      eventId: event.eventId,
-      name: event.name,
-      minTier: event.minTier,
-      minTotalDistanceMeters: event.minTotalDistanceMeters,
-      targetDistanceMeters: event.targetDistanceMeters,
-      expReward: event.expReward,
-      startTime: event.startTime,
-      endTime: event.endTime,
-      active: event.active,
-      eligible: user ? isEligibleForEvent(user, event, now) : false,
-      status: user ? participationMap.get(event.eventId) ?? null : null,
-    }));
+    const response = events.map((event) => {
+      const participation = user
+        ? participationMap.get(event.eventId)
+        : null;
+      const distanceCovered = participation?.distanceCovered ?? 0;
+      const progressPercent =
+        event.targetDistanceMeters > 0
+          ? Math.min(
+              100,
+              Math.round(
+                (distanceCovered / event.targetDistanceMeters) * 100,
+              ),
+            )
+          : 0;
+
+      return {
+        eventId: event.eventId,
+        name: event.name,
+        minTier: event.minTier,
+        minTotalDistanceMeters: event.minTotalDistanceMeters,
+        targetDistanceMeters: event.targetDistanceMeters,
+        expReward: event.expReward,
+        startTime: event.startTime,
+        endTime: event.endTime,
+        active: event.active,
+        eligible: user ? isEligibleForEvent(user, event, now) : false,
+        status: participation?.status ?? null,
+        distanceCovered: participation ? distanceCovered : 0,
+        progressPercent: participation ? progressPercent : 0,
+      };
+    });
 
     return res.json(response);
   } catch (error) {
@@ -1189,6 +1273,9 @@ app.get("/events/:id/status", async (req, res) => {
           eventId,
         },
       },
+      include: {
+        event: { select: { targetDistanceMeters: true } },
+      },
     });
 
     if (!participation) {
@@ -1200,9 +1287,23 @@ app.get("/events/:id/status", async (req, res) => {
       });
     }
 
+    const targetDistanceMeters = participation.event.targetDistanceMeters;
+    const progressPercent =
+      targetDistanceMeters > 0
+        ? Math.min(
+            100,
+            Math.round(
+              (participation.distanceCovered / targetDistanceMeters) * 100,
+            ),
+          )
+        : 0;
+
     return res.json({
       eventId,
       status: participation.status,
+      distanceCovered: participation.distanceCovered,
+      targetDistanceMeters,
+      progressPercent,
       completionRunId: participation.completionRunId,
       completedAt: participation.completedAt,
     });
@@ -1212,6 +1313,145 @@ app.get("/events/:id/status", async (req, res) => {
       error: {
         code: "ERR_INTERNAL",
         message: "Failed to fetch event status",
+      },
+    });
+  }
+});
+
+// ── Achievement Claim ─────────────────────────────────────────────────
+
+app.post("/api/achievements/claim", async (req, res) => {
+  try {
+    const raw = req.body || {};
+    const userAddress =
+      typeof raw.userAddress === "string" ? raw.userAddress.trim() : "";
+    const eventId =
+      typeof raw.eventId === "string" ? raw.eventId.trim() : "";
+    const tier = Number(raw.tier);
+    const metadataHash =
+      typeof raw.metadataHash === "string" ? raw.metadataHash.trim() : "";
+
+    if (!isValidWalletAddress(userAddress)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "userAddress must be a valid 0x address",
+        },
+      });
+    }
+
+    if (!isValidEventId(eventId)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "eventId must be a valid bytes32 hex string",
+        },
+      });
+    }
+
+    if (!Number.isFinite(tier) || tier < 1 || tier > 5) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "tier must be between 1 and 5",
+        },
+      });
+    }
+
+    if (!/^0x[a-fA-F0-9]{64}$/.test(metadataHash)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "metadataHash must be a valid bytes32 hex string",
+        },
+      });
+    }
+
+    if (!CAN_SIGN_ACHIEVEMENT) {
+      return res.status(503).json({
+        error: {
+          code: "ERR_ACHIEVEMENT_SIGNING_DISABLED",
+          message: "Achievement signing is not configured",
+        },
+      });
+    }
+
+    const normalizedWallet = normalizeWalletAddress(userAddress);
+
+    const user = await prisma.user.findUnique({
+      where: { walletAddress: normalizedWallet },
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        error: { code: "ERR_NOT_FOUND", message: "User not found" },
+      });
+    }
+
+    const achievement = await prisma.achievement.findUnique({
+      where: {
+        userId_eventId: { userId: user.id, eventId },
+      },
+    });
+
+    if (!achievement) {
+      return res.status(404).json({
+        error: {
+          code: "ERR_NOT_FOUND",
+          message: "No completed achievement found for this event",
+        },
+      });
+    }
+
+    if (achievement.txHash) {
+      return res.status(409).json({
+        error: {
+          code: "ERR_ALREADY_CLAIMED",
+          message: "Achievement has already been claimed on-chain",
+        },
+      });
+    }
+
+    // Fetch nonce from AchievementNFT contract
+    const rpcUrl =
+      process.env.RPC_URL ||
+      "https://base-sepolia.g.alchemy.com/v2/zLbuFi4TN6im35POeM45p";
+    const provider = new JsonRpcProvider(rpcUrl);
+    const achievementContract = new Contract(
+      process.env.ACHIEVEMENT_NFT_ADDRESS,
+      ["function nonces(address) view returns (uint256)"],
+      provider,
+    );
+
+    const onChainNonce = await achievementContract.nonces(normalizedWallet);
+    const nonce = Number(onChainNonce);
+
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const deadline = nowUnix + 600;
+
+    const signature = await signAchievementClaim(
+      normalizedWallet,
+      eventId,
+      tier,
+      metadataHash,
+      nonce,
+      deadline,
+    );
+
+    return res.json({
+      success: true,
+      signature,
+      deadline,
+      eventId,
+      tier,
+      metadataHash,
+    });
+  } catch (error) {
+    console.error("POST /api/achievements/claim failed:", error);
+    return res.status(500).json({
+      error: {
+        code: "ERR_INTERNAL",
+        message: "Failed to generate achievement claim signature",
       },
     });
   }

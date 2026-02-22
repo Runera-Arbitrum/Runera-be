@@ -24,7 +24,9 @@ enum EventParticipationStatus {
 
 enum RejectReason {
   ERR_DISTANCE_SHORT
+  ERR_DISTANCE_BELOW_MINIMUM
   ERR_PACE_IMPOSSIBLE
+  ERR_PACE_TOO_SLOW
   ERR_DURATION_SHORT
   ERR_TIMESTAMP_INVALID
   ERR_NO_DEVICE_ATTESTATION
@@ -138,6 +140,7 @@ model EventParticipation {
   userId               String
   eventId              String   @db.VarChar(66)
   status               EventParticipationStatus  @default(JOINED)
+  distanceCovered      Int                       @default(0)
   joinedAt             DateTime                  @default(now())
   completedAt          DateTime?
   completionRunId      String?
