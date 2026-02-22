@@ -6,15 +6,14 @@ const dotenv = require("dotenv");
 const jwt = require("jsonwebtoken");
 const { randomBytes } = require("crypto");
 const { verifyMessage, JsonRpcProvider, Contract, Wallet, parseEther } = require("ethers");
-const { prisma } = require("./prisma");
+dotenv.config();
+const { prisma, isDatabaseUnavailableError, databaseConnectionInfo } = require("./prisma");
 const {
   calculateLevel,
   calculateTier,
   calculateLongestStreakDays,
 } = require("./utils/levelTier");
 const { signProfileStatsUpdate, signAchievementClaim } = require("./utils/eip712");
-
-dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -58,8 +57,29 @@ app.use(
 );
 app.use(express.json());
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok" });
+app.get("/health", async (_req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    return res.json({
+      status: "ok",
+      database: "ok",
+      datasource: {
+        source: databaseConnectionInfo.source,
+        target: databaseConnectionInfo.target,
+      },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown database error";
+    console.error("Health check database probe failed:", message);
+    return res.status(503).json({
+      status: "degraded",
+      database: "unavailable",
+      datasource: {
+        source: databaseConnectionInfo.source,
+        target: databaseConnectionInfo.target,
+      },
+    });
+  }
 });
 
 function isValidWalletAddress(address) {
@@ -152,8 +172,177 @@ function getTierName(tier) {
   }
 }
 
+function toSafeNumber(value, fallback = 0) {
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function buildProfileMetadataResponse(address, profileSnapshot) {
+  const normalizedAddress = normalizeWalletAddress(address);
+  const tierValue = toSafeNumber(profileSnapshot.tier, 1);
+  const levelValue = toSafeNumber(profileSnapshot.level, 1);
+  const xpValue = toSafeNumber(profileSnapshot.xp, 0);
+  const totalDistanceMetersValue = toSafeNumber(profileSnapshot.totalDistanceMeters, 0);
+  const runCountValue = toSafeNumber(profileSnapshot.runCount, 0);
+  const longestStreakDaysValue = toSafeNumber(profileSnapshot.longestStreakDays, 0);
+  const achievementCountValue = toSafeNumber(profileSnapshot.achievementCount, 0);
+
+  return {
+    name: `RUNERA Profile - ${getTierName(tierValue)}`,
+    description: `Level ${levelValue} Runner`,
+    image: `${API_BASE_URL}/profile/${normalizedAddress}/image`,
+    attributes: [
+      { trait_type: "Tier", value: getTierName(tierValue) },
+      { trait_type: "Level", value: levelValue },
+      { trait_type: "XP", value: xpValue },
+      {
+        trait_type: "Total Distance (km)",
+        value: totalDistanceMetersValue / 1000,
+      },
+      { trait_type: "Runs", value: runCountValue },
+      { trait_type: "Longest Streak (days)", value: longestStreakDaysValue },
+      { trait_type: "Achievements", value: achievementCountValue },
+    ],
+  };
+}
+
+async function getOnchainProfileSnapshot(address) {
+  const profileAddress = process.env.PROFILE_NFT_ADDRESS;
+  const rpcUrl = process.env.RPC_URL || FAUCET_RPC_URL;
+
+  if (!profileAddress || !rpcUrl) {
+    return null;
+  }
+
+  try {
+    const provider = new JsonRpcProvider(rpcUrl);
+    const profileContract = new Contract(
+      profileAddress,
+      [
+        "function hasProfile(address user) view returns (bool)",
+        "function getProfile(address user) view returns (tuple(uint96 xp,uint16 level,uint32 runCount,uint32 achievementCount,uint64 totalDistanceMeters,uint32 longestStreakDays,uint64 lastUpdated,bool exists))",
+        "function getProfileTier(address user) view returns (uint8)",
+      ],
+      provider,
+    );
+
+    const normalizedAddress = normalizeWalletAddress(address);
+    const hasProfile = await profileContract.hasProfile(normalizedAddress);
+    if (!hasProfile) {
+      return null;
+    }
+
+    const [rawProfile, rawTier] = await Promise.all([
+      profileContract.getProfile(normalizedAddress),
+      profileContract.getProfileTier(normalizedAddress),
+    ]);
+
+    if (!rawProfile || rawProfile.exists === false) {
+      return null;
+    }
+
+    return {
+      tier: toSafeNumber(rawTier, 1),
+      level: toSafeNumber(rawProfile.level, 1),
+      xp: toSafeNumber(rawProfile.xp, 0),
+      totalDistanceMeters: toSafeNumber(rawProfile.totalDistanceMeters, 0),
+      runCount: toSafeNumber(rawProfile.runCount, 0),
+      longestStreakDays: toSafeNumber(rawProfile.longestStreakDays, 0),
+      achievementCount: toSafeNumber(rawProfile.achievementCount, 0),
+    };
+  } catch (error) {
+    console.error("Failed to read on-chain profile snapshot:", error);
+    return null;
+  }
+}
+
+function unixToDate(value) {
+  const seconds = toSafeNumber(value, 0);
+  if (seconds <= 0) {
+    return null;
+  }
+  return new Date(seconds * 1000);
+}
+
+async function getOnchainEventsSnapshot() {
+  const eventRegistryAddress = process.env.EVENT_REGISTRY_ADDRESS;
+  const rpcUrl = process.env.RPC_URL || FAUCET_RPC_URL;
+
+  if (!eventRegistryAddress || !rpcUrl) {
+    return [];
+  }
+
+  try {
+    const provider = new JsonRpcProvider(rpcUrl);
+    const eventRegistryContract = new Contract(
+      eventRegistryAddress,
+      [
+        "function getEventCount() view returns (uint256)",
+        "function getEventIdByIndex(uint256 index) view returns (bytes32)",
+        "function getEvent(bytes32 eventId) view returns (tuple(bytes32 eventId,string name,uint64 startTime,uint64 endTime,uint32 maxParticipants,uint32 currentParticipants,bool active))",
+      ],
+      provider,
+    );
+
+    const totalCount = toSafeNumber(await eventRegistryContract.getEventCount(), 0);
+    const safeCount = Math.max(0, Math.min(totalCount, 200));
+    const eventIds = await Promise.all(
+      Array.from({ length: safeCount }, (_, index) =>
+        eventRegistryContract.getEventIdByIndex(index),
+      ),
+    );
+
+    const configs = await Promise.all(
+      eventIds.map((eventId) => eventRegistryContract.getEvent(eventId)),
+    );
+
+    const mapped = configs.map((config) => ({
+      eventId: config.eventId,
+      name: config.name,
+      minTier: 0,
+      minTotalDistanceMeters: 0,
+      targetDistanceMeters: 0,
+      expReward: 0,
+      startTime: unixToDate(config.startTime),
+      endTime: unixToDate(config.endTime),
+      active: Boolean(config.active),
+      eligible: false,
+      status: null,
+      distanceCovered: 0,
+      progressPercent: 0,
+    }));
+
+    mapped.sort((a, b) => {
+      const aTime = a.startTime ? a.startTime.getTime() : 0;
+      const bTime = b.startTime ? b.startTime.getTime() : 0;
+      return bTime - aTime;
+    });
+
+    return mapped;
+  } catch (error) {
+    console.error("Failed to read on-chain events snapshot:", error);
+    return [];
+  }
+}
+
 function buildLoginMessage(nonce) {
   return `RUNERA login\nNonce: ${nonce}`;
+}
+
+function sendDatabaseUnavailable(res) {
+  return res.status(503).json({
+    error: {
+      code: "ERR_DATABASE_UNAVAILABLE",
+      message: "Database temporarily unavailable. Please try again shortly.",
+      details: {
+        datasourceSource: databaseConnectionInfo.source,
+        datasourceTarget: databaseConnectionInfo.target,
+      },
+    },
+  });
 }
 
 async function issueJwt(user) {
@@ -924,6 +1113,9 @@ app.get("/runs", async (req, res) => {
     return res.json(response);
   } catch (error) {
     console.error("GET /runs failed:", error);
+    if (isDatabaseUnavailableError(error)) {
+      return sendDatabaseUnavailable(res);
+    }
     return res.status(500).json({
       error: {
         code: "ERR_INTERNAL",
@@ -1106,6 +1298,13 @@ app.get("/events", async (req, res) => {
     return res.json(response);
   } catch (error) {
     console.error("GET /events failed:", error);
+    if (isDatabaseUnavailableError(error)) {
+      const onchainEvents = await getOnchainEventsSnapshot();
+      if (onchainEvents.length > 0) {
+        return res.json(onchainEvents);
+      }
+      return sendDatabaseUnavailable(res);
+    }
     return res.status(500).json({
       error: {
         code: "ERR_INTERNAL",
@@ -1318,15 +1517,20 @@ app.get("/events/:id/status", async (req, res) => {
   }
 });
 
-// ── Achievement Claim ─────────────────────────────────────────────────
+// ── Achievement Claim (shared logic) ─────────────────────────────────
 
-app.post("/api/achievements/claim", async (req, res) => {
+async function handleAchievementClaim(req, res) {
   try {
     const raw = req.body || {};
     const userAddress =
       typeof raw.userAddress === "string" ? raw.userAddress.trim() : "";
+    // Support eventId from URL params (for /events/:id/claim) or body
     const eventId =
-      typeof raw.eventId === "string" ? raw.eventId.trim() : "";
+      typeof req.params.id === "string" && isValidEventId(req.params.id)
+        ? req.params.id.trim()
+        : typeof raw.eventId === "string"
+          ? raw.eventId.trim()
+          : "";
     const tier = Number(raw.tier);
     const metadataHash =
       typeof raw.metadataHash === "string" ? raw.metadataHash.trim() : "";
@@ -1388,6 +1592,32 @@ app.post("/api/achievements/claim", async (req, res) => {
       });
     }
 
+    // Validate event participation is COMPLETED
+    const participation = await prisma.eventParticipation.findUnique({
+      where: {
+        userId_eventId: { userId: user.id, eventId },
+      },
+      include: { event: true },
+    });
+
+    if (!participation) {
+      return res.status(404).json({
+        error: {
+          code: "ERR_NOT_JOINED",
+          message: "User has not joined this event",
+        },
+      });
+    }
+
+    if (participation.status !== "COMPLETED") {
+      return res.status(400).json({
+        error: {
+          code: "ERR_TARGET_NOT_REACHED",
+          message: `Event target not reached yet. Progress: ${participation.distanceCovered}/${participation.event.targetDistanceMeters} meters`,
+        },
+      });
+    }
+
     const achievement = await prisma.achievement.findUnique({
       where: {
         userId_eventId: { userId: user.id, eventId },
@@ -1438,20 +1668,170 @@ app.post("/api/achievements/claim", async (req, res) => {
       deadline,
     );
 
+    // Update achievement record with metadataHash
+    await prisma.achievement.update({
+      where: { id: achievement.id },
+      data: { metadataHash },
+    });
+
+    // Award XP bonus from event reward (if not already awarded)
+    const expReward = participation.event.expReward || 0;
+    if (expReward > 0) {
+      const newExp = user.exp + expReward;
+      const newLevel = calculateLevel(newExp);
+      const newTier = calculateTier(newLevel);
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          exp: newExp,
+          level: newLevel,
+          tier: newTier,
+        },
+      });
+
+      console.log(
+        `Awarded ${expReward} XP to user ${normalizedWallet} for event ${eventId}. New XP: ${newExp}, Level: ${newLevel}, Tier: ${newTier}`,
+      );
+    }
+
     return res.json({
       success: true,
       signature,
       deadline,
+      achievementData: {
+        eventId,
+        tokenId: null,
+        nonce,
+        tier,
+        metadataHash,
+        deadline,
+      },
+      // Keep flat fields for backward compatibility
       eventId,
       tier,
       metadataHash,
+      expRewarded: expReward,
     });
   } catch (error) {
-    console.error("POST /api/achievements/claim failed:", error);
+    console.error("Achievement claim failed:", error);
     return res.status(500).json({
       error: {
         code: "ERR_INTERNAL",
         message: "Failed to generate achievement claim signature",
+      },
+    });
+  }
+}
+
+app.post("/api/achievements/claim", handleAchievementClaim);
+
+// ── Event-specific Claim Route ───────────────────────────────────────
+// POST /events/:id/claim - Claim achievement for a specific event
+app.post("/events/:id/claim", handleAchievementClaim);
+
+// ── Achievement Confirm (record txHash after on-chain mint) ──────────
+
+app.post("/api/achievements/confirm", async (req, res) => {
+  try {
+    const raw = req.body || {};
+    const userAddress =
+      typeof raw.userAddress === "string" ? raw.userAddress.trim() : "";
+    const eventId =
+      typeof raw.eventId === "string" ? raw.eventId.trim() : "";
+    const txHash =
+      typeof raw.txHash === "string" ? raw.txHash.trim() : "";
+    const tokenId = raw.tokenId != null ? BigInt(raw.tokenId) : null;
+
+    if (!isValidWalletAddress(userAddress)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "userAddress must be a valid 0x address",
+        },
+      });
+    }
+
+    if (!isValidEventId(eventId)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "eventId must be a valid bytes32 hex string",
+        },
+      });
+    }
+
+    if (!/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+      return res.status(400).json({
+        error: {
+          code: "ERR_BAD_REQUEST",
+          message: "txHash must be a valid transaction hash",
+        },
+      });
+    }
+
+    const normalizedWallet = normalizeWalletAddress(userAddress);
+
+    const user = await prisma.user.findUnique({
+      where: { walletAddress: normalizedWallet },
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        error: { code: "ERR_NOT_FOUND", message: "User not found" },
+      });
+    }
+
+    const achievement = await prisma.achievement.findUnique({
+      where: {
+        userId_eventId: { userId: user.id, eventId },
+      },
+    });
+
+    if (!achievement) {
+      return res.status(404).json({
+        error: {
+          code: "ERR_NOT_FOUND",
+          message: "Achievement not found",
+        },
+      });
+    }
+
+    if (achievement.txHash) {
+      return res.status(409).json({
+        error: {
+          code: "ERR_ALREADY_CONFIRMED",
+          message: "Achievement already confirmed on-chain",
+        },
+      });
+    }
+
+    // Record the on-chain transaction details
+    await prisma.achievement.update({
+      where: { id: achievement.id },
+      data: {
+        txHash,
+        tokenId,
+        mintedAt: new Date(),
+      },
+    });
+
+    console.log(
+      `Achievement confirmed on-chain for user ${normalizedWallet}, event ${eventId}, txHash: ${txHash}`,
+    );
+
+    return res.json({
+      success: true,
+      message: "Achievement confirmed on-chain",
+      txHash,
+      tokenId: tokenId != null ? tokenId.toString() : null,
+    });
+  } catch (error) {
+    console.error("POST /api/achievements/confirm failed:", error);
+    return res.status(500).json({
+      error: {
+        code: "ERR_INTERNAL",
+        message: "Failed to confirm achievement",
       },
     });
   }
@@ -1473,12 +1853,33 @@ app.get("/profile/:address/metadata", async (req, res) => {
       });
     }
 
-    const user = await prisma.user.findUnique({
-      where: { walletAddress: address.toLowerCase() },
-      include: { achievements: true },
-    });
+    const normalizedAddress = normalizeWalletAddress(address);
+    let user = null;
+
+    try {
+      user = await prisma.user.findUnique({
+        where: { walletAddress: normalizedAddress },
+        include: { achievements: true },
+      });
+    } catch (dbError) {
+      if (!isDatabaseUnavailableError(dbError)) {
+        throw dbError;
+      }
+
+      const onchainProfile = await getOnchainProfileSnapshot(normalizedAddress);
+      if (onchainProfile) {
+        return res.json(buildProfileMetadataResponse(normalizedAddress, onchainProfile));
+      }
+
+      throw dbError;
+    }
 
     if (!user) {
+      const onchainProfile = await getOnchainProfileSnapshot(normalizedAddress);
+      if (onchainProfile) {
+        return res.json(buildProfileMetadataResponse(normalizedAddress, onchainProfile));
+      }
+
       return res.status(404).json({
         error: {
           code: "ERR_NOT_FOUND",
@@ -1487,25 +1888,22 @@ app.get("/profile/:address/metadata", async (req, res) => {
       });
     }
 
-    return res.json({
-      name: `RUNERA Profile - ${getTierName(user.tier)}`,
-      description: `Level ${user.level} Runner`,
-      image: `${API_BASE_URL}/profile/${address.toLowerCase()}/image`,
-      attributes: [
-        { trait_type: "Tier", value: getTierName(user.tier) },
-        { trait_type: "Level", value: user.level },
-        { trait_type: "XP", value: user.exp },
-        {
-          trait_type: "Total Distance (km)",
-          value: user.totalDistanceMeters / 1000,
-        },
-        { trait_type: "Runs", value: user.runCount },
-        { trait_type: "Longest Streak (days)", value: user.longestStreakDays },
-        { trait_type: "Achievements", value: user.achievements.length },
-      ],
-    });
+    return res.json(
+      buildProfileMetadataResponse(normalizedAddress, {
+        tier: user.tier,
+        level: user.level,
+        xp: user.exp,
+        totalDistanceMeters: user.totalDistanceMeters,
+        runCount: user.runCount,
+        longestStreakDays: user.longestStreakDays,
+        achievementCount: user.achievements.length,
+      }),
+    );
   } catch (error) {
     console.error("GET /profile/:address/metadata failed:", error);
+    if (isDatabaseUnavailableError(error)) {
+      return sendDatabaseUnavailable(res);
+    }
     return res.status(500).json({
       error: {
         code: "ERR_INTERNAL",
